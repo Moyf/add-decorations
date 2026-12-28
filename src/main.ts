@@ -1,10 +1,14 @@
-import { MarkdownView, Plugin, setIcon } from 'obsidian';
-import { DEFAULT_SETTINGS, DecoratorPluginSettings, DecorationSettingTab } from './settings';
+import { Notice, Plugin, setIcon } from 'obsidian';
+import { normalizeSettings, DecoratorPluginSettings, DecorationSettingTab } from './settings';
 import { createTaskMarkerPlugin } from './plugins/taskMarkerPlugin';
 
 export default class DecoratorPlugin extends Plugin {
 	settings: DecoratorPluginSettings;
-	private taskMarkerExtension: ReturnType<typeof createTaskMarkerPlugin> | null = null;
+	private readonly taskMarkerExtensions: ReturnType<typeof createTaskMarkerPlugin>[] = [];
+	private refreshTimer: number | null = null;
+	private disposed = false;
+	private settingsTab: DecorationSettingTab | null = null;
+	private saveQueue: Promise<void> = Promise.resolve();
 	// 创建一个共享的设置对象，用于在扩展中引用
 	public sharedSettings: { current: DecoratorPluginSettings } = { current: {} as DecoratorPluginSettings };
 	// 状态栏项
@@ -30,30 +34,18 @@ export default class DecoratorPlugin extends Plugin {
 		// 添加点击事件
 		this.statusBarItem.addEventListener('click', (evt: MouseEvent) => {
 			evt.preventDefault();
-			// 切换 enableTaskFade 设置
-			void (async () => {
-				this.settings.enableTaskFade = !this.settings.enableTaskFade;
-				await this.saveSettings();
-				// 更新状态栏按钮状态
-				this.updateStatusBarItem();
-				// 重新加载装饰器扩展
-				this.reloadTaskMarkerExtension();
-			})();
+			void this.toggleTaskFade();
 		});
 
 		// This adds a settings tab so the user can configure various aspects of the plugin
-		this.addSettingTab(new DecorationSettingTab(this.app, this));
+		this.settingsTab = new DecorationSettingTab(this.app, this);
+		this.addSettingTab(this.settingsTab);
 
 		// Add command to toggle task fade effect
 		this.addCommand({
 			id: 'toggle-task-fade',
 			name: 'Toggle task fade effect',
-			callback: async () => {
-				this.settings.enableTaskFade = !this.settings.enableTaskFade;
-				await this.saveSettings();
-				this.updateStatusBarItem();
-				this.reloadTaskMarkerExtension();
-			}
+			callback: () => this.toggleTaskFade(),
 		});
 
 		// 如果需要全局 DOM 事件监听，可以在这里添加
@@ -65,48 +57,67 @@ export default class DecoratorPlugin extends Plugin {
 	}
 
 	onunload() {
-		// 清理资源
-		this.taskMarkerExtension = null;
+		this.disposed = true;
+		this.settingsTab = null;
+		if (this.refreshTimer !== null) {
+			window.clearTimeout(this.refreshTimer);
+			this.refreshTimer = null;
+		}
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as Partial<DecoratorPluginSettings>);
+		this.settings = normalizeSettings(await this.loadData());
 	}
 
-	async saveSettings() {
-		await this.saveData(this.settings);
-		// 更新状态栏按钮以反映设置更改
-		this.updateStatusBarItem();
+	/** Merge one explicit update against the last successful save, in invocation order. */
+	saveSettings(update: Partial<DecoratorPluginSettings> | ((previous: Readonly<DecoratorPluginSettings>) => Partial<DecoratorPluginSettings>)): Promise<void> {
+		const change = typeof update === 'function' ? update : { ...update };
+		const write = this.saveQueue.then(async () => {
+			const next = normalizeSettings({ ...this.settings, ...(typeof change === 'function' ? change(this.settings) : change) });
+			if (next.displayTaskNumber === this.settings.displayTaskNumber && next.enableTaskFade === this.settings.enableTaskFade) return;
+			await this.saveData(next);
+			this.settings = next;
+			if (this.disposed) return;
+			// Refresh errors are not disk-write failures: the settings are already saved.
+			try {
+				this.reloadTaskMarkerExtension();
+				this.updateStatusBarItem();
+				this.settingsTab?.refreshCommittedSettings();
+			} catch (error) {
+				console.error('Task Decorator settings saved, but refresh failed:', error);
+			}
+		});
+		// A failed write must not block the next independent update or retry.
+		this.saveQueue = write.catch(() => undefined);
+		return write;
+	}
+
+	private async toggleTaskFade() {
+		try {
+			await this.saveSettings(previous => ({ enableTaskFade: !previous.enableTaskFade }));
+		} catch {
+			new Notice('Could not save the task fade setting.');
+		}
 	}
 
 	loadTaskMarkerExtension() {
-		// 初始化共享设置
-		this.sharedSettings.current = this.settings;
-		// 创建扩展，传递共享设置引用
-		this.taskMarkerExtension = createTaskMarkerPlugin(this.sharedSettings);
-		this.registerEditorExtension([this.taskMarkerExtension]);
+		this.disposed = false;
+		this.sharedSettings.current = { ...this.settings };
+		this.taskMarkerExtensions.splice(0, this.taskMarkerExtensions.length, createTaskMarkerPlugin(this.sharedSettings));
+		// Obsidian retains the array so it can be reconfigured without touching note text.
+		this.registerEditorExtension(this.taskMarkerExtensions);
 	}
 
 	reloadTaskMarkerExtension() {
-		// 更新共享设置，这样已注册的扩展会自动使用新设置
-		this.sharedSettings.current = this.settings;
-		console.debug('Updated shared settings:', this.settings);
-
-		// 触发编辑器重新渲染以应用新设置
-		setTimeout(() => {
-			this.app.workspace.iterateAllLeaves((leaf) => {
-				if (leaf.view.getViewType() === 'markdown') {
-					const markdownView = leaf.view as MarkdownView;
-					// 触发编辑器内容变化事件来强制重新计算装饰
-					const editor = markdownView?.editor ?? null;
-					if (!editor) return;
-
-					const cursor = editor.getCursor();
-					const content = editor.getValue();
-					editor.setValue(content);
-					editor.setCursor(cursor);
-				}
-			});
+		if (this.disposed) return;
+		this.sharedSettings.current = { ...this.settings };
+		if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+		// Coalesce rapid setting changes. updateOptions reconfigures all Markdown
+		// editors, so do this once, without rewriting their documents or selections.
+		this.refreshTimer = window.setTimeout(() => {
+			this.refreshTimer = null;
+			this.taskMarkerExtensions.splice(0, this.taskMarkerExtensions.length, createTaskMarkerPlugin(this.sharedSettings));
+			this.app.workspace.updateOptions();
 		}, 100);
 	}
 
